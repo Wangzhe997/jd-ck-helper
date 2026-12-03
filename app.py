@@ -30,7 +30,6 @@ import re
 import sys
 import threading
 import time
-import uuid
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request as urlreq
@@ -557,8 +556,7 @@ function go(e){
       btn.disabled=false;
       if(d.ok){
         try{localStorage.setItem('jdck_user',u)}catch(e){}
-        // 保留 #ck= 片段（油猴脚本回跳时带到首页继续自动提交）
-        location.href='/'+location.hash;
+        location.href='/';
       }else{
         el.style.display='block';el.textContent='❌ '+(d.msg||'用户名或密码错误');
         document.getElementById('pw').select();
@@ -571,92 +569,6 @@ function go(e){
 </script>
 </body>
 </html>
-"""
-
-
-# ---------------------------------------------------------------- 油猴脚本
-# 京东 pt_key 是 HttpOnly，普通 javascript: 书签读不到；油猴的 GM_cookie 可以。
-# 脚本由服务端动态生成，把本工具地址烤进去，用户只需安装一次。
-USERSCRIPT = """// ==UserScript==
-// @name         JD CK 助手 - 一键提取 Cookie
-// @namespace    https://github.com/Wangzhe997/jd-ck-helper
-// @version      1.1
-// @description  在京东页面一键读取 pt_key/pt_pin（含 HttpOnly）并回传给 JD CK 助手
-// @match        https://*.jd.com/*
-// @match        http://*.jd.com/*
-// @grant        GM_cookie
-// @grant        GM_registerMenuCommand
-// @updateURL    __BASE__/ck.user.js
-// @downloadURL  __BASE__/ck.user.js
-// @run-at       document-idle
-// ==/UserScript==
-
-(function () {
-  'use strict';
-  var TOOL = '__BASE__';
-
-  // 从一组候选域名读取 Cookie 并合并；不再只盯死 m.jd.com
-  function readAll(list, done) {
-    var pool = {}, names = [], remaining = list.length, errs = [];
-    if (!remaining) { done(pool, names, errs); return; }
-    list.forEach(function (url) {
-      try {
-        GM_cookie.list({ url: url }, function (cookies, err) {
-          if (err) errs.push(url + ': ' + (err.message || err));
-          (cookies || []).forEach(function (c) {
-            pool[c.name] = c.value;
-            if (names.indexOf(c.name) < 0) names.push(c.name);
-          });
-          if (--remaining === 0) done(pool, names, errs);
-        });
-      } catch (e) {
-        errs.push(url + ': ' + e);
-        if (--remaining === 0) done(pool, names, errs);
-      }
-    });
-  }
-
-  function extract() {
-    var sent = false;
-    function back(ck) {
-      if (sent) return;
-      sent = true;
-      location.href = TOOL + '/?from=jd#ck=' + encodeURIComponent(ck);
-    }
-    if (typeof GM_cookie === 'undefined' || !GM_cookie.list) {
-      alert('当前脚本管理器不支持 GM_cookie。请使用 Tampermonkey，并在脚本设置中允许 Cookie 权限。');
-      return;
-    }
-    // 当前页面优先（覆盖 www/my/order 等任意京东子域），再补常用域名
-    var hosts = [location.origin + '/'];
-    ['https://www.jd.com/', 'https://m.jd.com/', 'https://passport.jd.com/',
-     'https://home.jd.com/', 'https://order.jd.com/'].forEach(function (u) {
-      if (hosts.indexOf(u) < 0) hosts.push(u);
-    });
-    readAll(hosts, function (pool, names, errs) {
-      var key = pool['pt_key'] || '', pin = pool['pt_pin'] || '';
-      if (key && pin) { back('pt_key=' + key + ';pt_pin=' + pin + ';'); return; }
-      var sample = names.slice(0, 12).join(', ') || '(一个都没读到)';
-      var hint = '读到的 Cookie：' + sample + '\\n当前页面：' + location.href;
-      if (errs.length) hint += '\\n读取报错：' + errs.slice(0, 2).join(' | ');
-      hint += '\\n\\n请确认：① 已在该页面登录京东；② 脚本管理器里此脚本的 Cookie 权限设为「允许全部」；③ 若用 iOS Userscripts，需在脚本设置开启 Cookie 访问。';
-      alert('没读到 pt_key / pt_pin。\\n' + hint);
-    });
-  }
-
-  if (typeof GM_registerMenuCommand === 'function') {
-    GM_registerMenuCommand('提取 CK 并提交到青龙', extract);
-  }
-
-  var btn = document.createElement('div');
-  btn.textContent = '提取CK\\u2192青龙';
-  btn.style.cssText = 'position:fixed;right:12px;bottom:18px;z-index:999999;' +
-    'padding:10px 15px;background:#e1251b;color:#fff;border-radius:22px;' +
-    'font-size:14px;line-height:1;box-shadow:0 2px 10px rgba(0,0,0,.28);' +
-    'cursor:pointer;user-select:none';
-  btn.addEventListener('click', extract);
-  if (document.body) document.body.appendChild(btn);
-})();
 """
 
 
@@ -726,14 +638,6 @@ class Handler(BaseHTTPRequestHandler):
                 ("Location", "/login"),
                 ("Set-Cookie",
                  "%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" % AUTH_COOKIE)])
-            return
-        if path == "/ck.user.js":
-            # 让脚本从当前访问的 Host 自动生成回跳地址，兼容 ddnsto 穿透域名
-            host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
-            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
-            base = "%s://%s" % (proto, host)
-            self._send(200, USERSCRIPT.replace("__BASE__", base),
-                       "application/javascript; charset=utf-8")
             return
         if AUTH_STATE["enabled"] and self._guard():
             return
@@ -978,10 +882,6 @@ PAGE = r"""<!doctype html>
   .spin{display:inline-block;animation:r 1s linear infinite}
   @keyframes r{to{transform:rotate(360deg)}}
   code.k{background:#f1f3f7;border-radius:5px;padding:1px 5px;font-size:12px}
-  .qrsteps{font-size:13px;color:#333c4e;line-height:1.8;margin:4px 0 2px}
-  .notice{border-left:4px solid var(--brand)}
-  /* 方法卡片网格：宽屏两列并排，窄屏自动单列 */
-  .methods{display:grid;grid-template-columns:1fr;gap:14px}
   .warnbar{margin-top:14px;background:#fff8ed;border:1px solid #ffd8a8;color:#8a5312;
            border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.7}
   .warnbar b{color:#b45309}
@@ -1005,16 +905,12 @@ PAGE = r"""<!doctype html>
     main{max-width:820px;padding:0 24px}
     .card{padding:20px 22px}
     .card h2{font-size:16px}
-    .methods{grid-template-columns:repeat(2,minmax(0,1fr))}
   }
   @media(min-width:1080px){
     header{padding:32px 0 26px}
     header h1{font-size:28px}
     main{max-width:1040px;padding:0 32px}
-    .methods{grid-template-columns:repeat(3,minmax(0,1fr))}
     .card{padding:22px 24px}
-    /* 电脑端让说明类卡片跨满整行，更易读 */
-    .notice{grid-column:1/-1}
   }
 </style>
 </head>
@@ -1086,28 +982,12 @@ PAGE = r"""<!doctype html>
     <div id="accList" class="tip">已提交账号：加载中…</div>
   </div>
 
-  <div class="card notice">
-    <h2>📌 关于扫码登录</h2>
-    <div class="tip" style="font-size:13px;margin-top:0">
-      ⚠️ <b>扫码登录已移除</b>：本工具运行在服务器（软路由）上，扫码请求由服务器 IP 发出，京东会判定登录环境异常并强制滑块安全验证（<code class="k">riskCode 1100</code>），程序无法自动通过，CK 始终下发不了。为避免每次白试，已下线该功能，请用下面两种稳定方式：<b>① 油猴脚本</b> 或 <b>② 手动粘贴 / ③ 抓包</b>。
-    </div>
-  </div>
-
-  <div class="methods">
-
   <div class="card">
-    <h2>① 短信验证码登录 · 油猴脚本一键提取（单手机推荐）</h2>
-    <div class="qrsteps">1. 手机浏览器装好 <b>Tampermonkey（油猴）</b> 插件<br>2. 点下面「安装油猴脚本」→ 在弹窗里确认安装（脚本会自动带上本工具地址）<br>3. 打开 <b>m.jd.com</b> → 选 <b>「手机验证码登录」</b> 登录成功<br>4. 页面上会出现红色悬浮按钮 <b>「提取CK→青龙」</b>，点它即自动跳回本页提交，<b>全程零复制粘贴</b></div>
-    <div class="grid2" style="margin-top:10px">
-      <button class="btn primary" id="bmInstall" onclick="installUserscript()">安装油猴脚本</button>
-      <button class="btn ghost" onclick="gotoJd()">去 m.jd.com 登录</button>
+    <h2>手动粘贴 Cookie</h2>
+    <div class="tip" style="margin-top:0">
+      在 <b>m.jd.com</b> 短信验证码登录 → 用 Alook 开发者工具 / 抓包复制完整 Cookie → 粘贴到下方 → 检测 → 提交。
+      扫码与一键提取已移除（服务器环境会被京东风控 <code class="k">riskCode 1100</code> 拦截），本工具只需粘贴即可完成。
     </div>
-    <div id="bmMsg" class="tip" style="color:var(--brand)"></div>
-    <div class="tip"><b>为什么要油猴而不是书签？</b> 京东把 <code class="k">pt_key</code> 设成了 HttpOnly，普通网页 JS（包括书签）根本读不到；只有油猴的 <code class="k">GM_cookie</code> 有权限读取，所以书签方案天生读不到 CK。<b>换账号</b>：在 m.jd.com 退出并登录另一个账号后，再点一次悬浮按钮即可。</div>
-  </div>
-
-  <div class="card">
-    <h2>② 手动粘贴 Cookie（备用）</h2>
     <textarea id="ckInput" placeholder="把整段 Cookie 粘贴到这里（乱七八糟没关系，会自动只保留 pt_key / pt_pin）"></textarea>
     <div class="preview" id="preview">识别到账号：<b>—</b></div>
     <div class="grid2">
@@ -1115,34 +995,31 @@ PAGE = r"""<!doctype html>
       <button class="btn primary" onclick="doPush()">一键提交到青龙</button>
     </div>
     <div class="msg" id="msg"></div>
+    <div class="sep">
+      <b>怎么获取 Cookie？</b>
+      <div class="tabs">
+        <div class="tab on" id="tabIos" onclick="switchTab('ios')">iPhone</div>
+        <div class="tab" id="tabAnd" onclick="switchTab('android')">安卓 / 电脑</div>
+      </div>
+      <div id="guide-ios">
+        <ol>
+          <li><b>推荐（最简单）：</b>App Store 安装 <b>Alook 浏览器</b></li>
+          <li>打开 <b>m.jd.com</b> → 用<b>手机短信验证码</b>登录（比密码登录 CK 更耐用）</li>
+          <li>底部 <b>工具箱 → 开发者工具 → Cookies</b>，复制完整 Cookie</li>
+          <li>回到本页粘贴，点「检测」再「提交到青龙」即可</li>
+        </ol>
+        <div class="tip">进阶：想要<b>更耐用的 App CK</b>，可用 Stream / HTTP Catcher 等抓包工具，抓京东 App 任意 <code class="k">api.m.jd.com</code> 请求头里的 Cookie（含 pt_key / pt_pin）。</div>
+      </div>
+      <div id="guide-android" style="display:none">
+        <ol>
+          <li>安卓 <b>Alook 浏览器</b>（免费）：m.jd.com 短信登录 → 工具箱 → 开发者工具 → Cookies 复制</li>
+          <li>或电脑浏览器访问 <b>m.jd.com</b> → F12 → Application → Cookies → 复制 <code class="k">pt_key</code> / <code class="k">pt_pin</code></li>
+          <li>回到本页粘贴 → 检测 → 提交</li>
+        </ol>
+        <div class="tip">App CK：HttpCanary / Reqable 抓包京东 App 的 <code class="k">api.m.jd.com</code> 请求，复制 Cookie 头。</div>
+      </div>
+    </div>
   </div>
-
-  <div class="card">
-    <h2>③ 开发者工具 / 抓包取 CK（备用）</h2>
-    <div class="tabs">
-      <div class="tab on" id="tabIos" onclick="switchTab('ios')">iPhone</div>
-      <div class="tab" id="tabAnd" onclick="switchTab('android')">安卓</div>
-    </div>
-    <div id="guide-ios">
-      <ol>
-        <li><b>推荐（最简单）：</b>App Store 安装 <b>Alook 浏览器</b></li>
-        <li>打开 <b>m.jd.com</b> → 用<b>手机短信验证码</b>登录（比密码登录 CK 更耐用）</li>
-        <li>底部 <b>工具箱 → 开发者工具 → Cookies</b>，复制完整 Cookie</li>
-        <li>回到本页粘贴，点「检测」再「提交到青龙」即可</li>
-      </ol>
-      <div class="tip">进阶：想要<b>更耐用的 App CK</b>，可用 Stream / HTTP Catcher 等抓包工具，抓京东 App 任意 <code class="k">api.m.jd.com</code> 请求头里的 Cookie（含 pt_key / pt_pin）。</div>
-    </div>
-    <div id="guide-android" style="display:none">
-      <ol>
-        <li>安卓 <b>Alook 浏览器</b>（免费）：m.jd.com 短信登录 → 工具箱 → 开发者工具 → Cookies 复制</li>
-        <li>或电脑浏览器访问 <b>m.jd.com</b> → F12 → Application → Cookies → 复制 <code class="k">pt_key</code> / <code class="k">pt_pin</code></li>
-        <li>回到本页粘贴 → 检测 → 提交</li>
-      </ol>
-      <div class="tip">App CK：HttpCanary / Reqable 抓包京东 App 的 <code class="k">api.m.jd.com</code> 请求，复制 Cookie 头。</div>
-    </div>
-  </div>
-
-  </div><!-- /methods -->
 
   <div class="card">
     <h2>为什么 CK 老是掉？</h2>
@@ -1181,7 +1058,7 @@ function showMsg(ok,text){const m=$('msg');m.className='msg '+(ok?'ok':'err');m.
 
 async function api(path,body){
   const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});
-  if(r.status===401){location.href='/login'+location.hash;throw new Error('登录已过期，正在跳转登录页')}
+  if(r.status===401){location.href='/login';throw new Error('登录已过期，正在跳转登录页')}
   return r.json();
 }
 
@@ -1196,9 +1073,9 @@ async function doCheck(){
   }catch(e){showMsg(false,'❌ 请求失败：'+esc(e.message))}
 }
 
-async function doPush(auto){
+async function doPush(){
   const c=parseCk(); if(!c){showMsg(false,'❌ 未识别到有效的 pt_key / pt_pin');return}
-  if(!auto && !confirm('确认把该 CK 提交到青龙（变量 '+envName+'）？'))return;
+  if(!confirm('确认把该 CK 提交到青龙（变量 '+envName+'）？'))return;
   $('msg').className='msg';$('msg').style.display='block';
   $('msg').innerHTML='⏳ 校验中并提交中…';
   try{
@@ -1224,37 +1101,6 @@ async function loadAccounts(){
       '<span class="meta">'+esc(x.remarks||'')+' · '+(x.enabled?'已启用':'已禁用')+'</span></div>'
     ).join(''):'还没有任何账号，提交第一个吧 👉';
   }catch(e){$('qlStatus').textContent='连接失败';$('accList').innerHTML='❌ '+esc(e.message)}
-}
-
-/* ---------- 油猴脚本一键提取 ---------- */
-function showBm(t){$('bmMsg').textContent=t}
-function installUserscript(){
-  const url=location.protocol+'//'+location.host+'/ck.user.js';
-  showBm('正在打开脚本安装地址…若没有自动安装，请复制此地址到装了油猴的浏览器打开：'+url);
-  window.open(url,'_blank');
-}
-async function copyBm(){
-  const url=location.protocol+'//'+location.host+'/ck.user.js';
-  let done=false;
-  try{await navigator.clipboard.writeText(url);done=true}catch(e){
-    try{
-      const ta=document.createElement('textarea');ta.value=url;document.body.appendChild(ta);
-      ta.select();done=document.execCommand('copy');document.body.removeChild(ta);
-    }catch(e2){}
-  }
-  showBm(done?'✅ 已复制脚本地址，去装了油猴的浏览器打开安装':'复制失败，请手动打开：'+url);
-  if(done)setTimeout(()=>showBm(''),8000);
-}
-function gotoJd(){location.href='https://m.jd.com/'}
-let cameFromJd=false;
-function checkHash(){
-  const m=location.hash.match(/[#&]ck=([^&]+)/);
-  if(!m)return false;
-  cameFromJd=/[?&]from=jd\b/.test(location.search)||/jd\.com/.test(document.referrer||'');
-  let ck;try{ck=decodeURIComponent(m[1])}catch(e){ck=m[1]}
-  history.replaceState(null,'',location.pathname);
-  $('ckInput').value=ck;parseCk();
-  return true;
 }
 
 /* ---------- 登录保护：设置 / 修改 / 关闭 ---------- */
@@ -1330,15 +1176,6 @@ if(AUTH_ON){
   $('secSetup').style.display='';
 }
 loadAccounts();
-if(checkHash()){
-  showMsg('','');$('msg').className='msg';$('msg').style.display='block';
-  if(cameFromJd){
-    $('msg').innerHTML='✅ 油猴脚本已提取到 CK（来自京东页面），正在自动提交青龙…';
-    doPush(true);
-  }else{
-    $('msg').innerHTML='已自动填入 CK，请点下方「一键提交到青龙」';
-  }
-}
 </script>
 </body>
 </html>
