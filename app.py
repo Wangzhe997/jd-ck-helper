@@ -580,18 +580,41 @@ function go(e){
 USERSCRIPT = """// ==UserScript==
 // @name         JD CK 助手 - 一键提取 Cookie
 // @namespace    https://github.com/Wangzhe997/jd-ck-helper
-// @version      1.0
+// @version      1.1
 // @description  在京东页面一键读取 pt_key/pt_pin（含 HttpOnly）并回传给 JD CK 助手
 // @match        https://*.jd.com/*
 // @match        http://*.jd.com/*
 // @grant        GM_cookie
 // @grant        GM_registerMenuCommand
+// @updateURL    __BASE__/ck.user.js
+// @downloadURL  __BASE__/ck.user.js
 // @run-at       document-idle
 // ==/UserScript==
 
 (function () {
   'use strict';
   var TOOL = '__BASE__';
+
+  // 从一组候选域名读取 Cookie 并合并；不再只盯死 m.jd.com
+  function readAll(list, done) {
+    var pool = {}, names = [], remaining = list.length, errs = [];
+    if (!remaining) { done(pool, names, errs); return; }
+    list.forEach(function (url) {
+      try {
+        GM_cookie.list({ url: url }, function (cookies, err) {
+          if (err) errs.push(url + ': ' + (err.message || err));
+          (cookies || []).forEach(function (c) {
+            pool[c.name] = c.value;
+            if (names.indexOf(c.name) < 0) names.push(c.name);
+          });
+          if (--remaining === 0) done(pool, names, errs);
+        });
+      } catch (e) {
+        errs.push(url + ': ' + e);
+        if (--remaining === 0) done(pool, names, errs);
+      }
+    });
+  }
 
   function extract() {
     var sent = false;
@@ -604,21 +627,20 @@ USERSCRIPT = """// ==UserScript==
       alert('当前脚本管理器不支持 GM_cookie。请使用 Tampermonkey，并在脚本设置中允许 Cookie 权限。');
       return;
     }
-    GM_cookie.list({ url: 'https://m.jd.com/' }, function (cookies, err) {
-      if (err || !cookies) {
-        alert('读取 Cookie 失败：' + (err && err.message || '未知错误'));
-        return;
-      }
-      var key = '', pin = '';
-      for (var i = 0; i < cookies.length; i++) {
-        if (cookies[i].name === 'pt_key') key = cookies[i].value;
-        if (cookies[i].name === 'pt_pin') pin = cookies[i].value;
-      }
-      if (!key || !pin) {
-        alert('还没读到京东登录态：请先在 m.jd.com 用短信验证码登录成功后再点。');
-        return;
-      }
-      back('pt_key=' + key + ';pt_pin=' + pin + ';');
+    // 当前页面优先（覆盖 www/my/order 等任意京东子域），再补常用域名
+    var hosts = [location.origin + '/'];
+    ['https://www.jd.com/', 'https://m.jd.com/', 'https://passport.jd.com/',
+     'https://home.jd.com/', 'https://order.jd.com/'].forEach(function (u) {
+      if (hosts.indexOf(u) < 0) hosts.push(u);
+    });
+    readAll(hosts, function (pool, names, errs) {
+      var key = pool['pt_key'] || '', pin = pool['pt_pin'] || '';
+      if (key && pin) { back('pt_key=' + key + ';pt_pin=' + pin + ';'); return; }
+      var sample = names.slice(0, 12).join(', ') || '(一个都没读到)';
+      var hint = '读到的 Cookie：' + sample + '\\n当前页面：' + location.href;
+      if (errs.length) hint += '\\n读取报错：' + errs.slice(0, 2).join(' | ');
+      hint += '\\n\\n请确认：① 已在该页面登录京东；② 脚本管理器里此脚本的 Cookie 权限设为「允许全部」；③ 若用 iOS Userscripts，需在脚本设置开启 Cookie 访问。';
+      alert('没读到 pt_key / pt_pin。\\n' + hint);
     });
   }
 
