@@ -432,9 +432,20 @@ def _auth_token():
     return "%d.%s" % (exp, _auth_sign(exp))
 
 
+def _new_session():
+    """生成一次会话，返回 (可直接用作 Cookie 头的键值对, Set-Cookie 头值, 过期时间戳)。
+
+    捷径从登录响应的 JSON 里取 cookie 字段即可，无需读取响应头。
+    """
+    exp = int(time.time()) + AUTH_TTL
+    token = "%d.%s" % (exp, _auth_sign(exp))
+    kv = "%s=%s" % (AUTH_COOKIE, token)
+    header = "%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax" % (kv, AUTH_TTL)
+    return kv, header, exp
+
+
 def _session_cookie():
-    return ("%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
-            % (AUTH_COOKIE, _auth_token(), AUTH_TTL))
+    return _new_session()[1]
 
 
 def _auth_ok(cookie_header):
@@ -677,8 +688,14 @@ class Handler(BaseHTTPRequestHandler):
                   and _check_pw(pw))
             if ok:
                 _login_ok(ip)
-                self._send(200, '{"ok": true}', "application/json; charset=utf-8",
-                           extra=[("Set-Cookie", _session_cookie())])
+                # 同时在 JSON 响应体里给出可用 Cookie，供捷径用「获取词典值」直接读取；
+                # Set-Cookie 头保留，不影响浏览器页面登录。
+                kv, header, exp = _new_session()
+                payload = {"ok": True, "cookie": kv,
+                           "cookie_name": AUTH_COOKIE, "exp": exp}
+                self._send(200, json.dumps(payload, ensure_ascii=False),
+                           "application/json; charset=utf-8",
+                           extra=[("Set-Cookie", header)])
             else:
                 _login_fail(ip)
                 self._json({"ok": False, "msg": "用户名或密码错误"}, 401)
