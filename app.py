@@ -71,6 +71,15 @@ LOGIN_LOCK_SECS = 120
 
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+# 京东会把登录会话与 UA / 设备指纹绑定：同一段 CK 用抓包时的 UA 才能通过 me-api 校验。
+# 依次尝试常见 UA，命中即返回，避免"青龙能用、校验却报 not login"的误判。
+UA_LIST = [
+    UA,
+    ("Mozilla/5.0 (Linux; Android 12; Pixel 5) AppleWebKit/537.36 "
+     "(KHTML, like Gecko) Chrome/110.0.0.0 Mobile Safari/537.36"),
+    ("jdapp;android;11.2.2;10;;network/wifi;model/Pixel;osVer/12;"
+     "appBuild/167802;jdSupportLv/10;"),
+]
 
 JD_ME_URL = "https://me-api.jd.com/user_new/info/GetJDUserInfoUnion"
 
@@ -101,6 +110,27 @@ def parse_ck(text):
     return ck, pins[0], None
 
 
+def parse_ck_raw(text):
+    """从粘贴文本提取"完整 Cookie"（保留 ppt_st 等全部字段），仅去空白/引号。
+
+    parse_ck() 只保留 pt_key/pt_pin 供写入青龙；但京东 me-api 校验时
+    UA/设备指纹会与完整 Cookie 绑定，缺字段容易被误判为 not login，
+    因此校验专用这份完整版本。
+    """
+    if not text:
+        return ""
+    parts = []
+    for seg in re.split(r"[;\n\r]+", text):
+        seg = seg.strip().strip('"\'')
+        if not seg or "=" not in seg:
+            continue
+        k, _, v = seg.partition("=")
+        k, v = k.strip(), v.strip().strip('"\'')
+        if k and v:
+            parts.append("%s=%s" % (k, v))
+    return ";".join(parts) + ";" if parts else ""
+
+
 def http_json(method, url, headers=None, payload=None, timeout=12):
     data = None
     hdrs = {"User-Agent": UA}
@@ -129,32 +159,43 @@ def _b64(data):
 
 # ---------------------------------------------------------------- 京东 CK 校验
 
-def check_jd(ck):
-    """调用京东 me-api 校验 CK，返回 dict"""
-    try:
-        res = http_json("GET", JD_ME_URL,
-                        headers={"Cookie": ck, "Referer": "https://home.m.jd.com/"})
-    except RuntimeError as e:
-        return {"ok": False, "msg": str(e)}
-    raw = res if isinstance(res, dict) else {}
-    data = raw.get("data") or {}
-    base = (data.get("userInfo") or {}).get("baseInfo") or {}
-    nickname = base.get("nickname")
-    if nickname:
-        return {"ok": True, "nickname": nickname,
-                "curPin": base.get("curPin") or ""}
-    # 未拿到昵称即视为失效
-    hint = ""
-    for key in ("msg", "message"):
-        v = raw.get(key)
-        if isinstance(v, str):
-            hint = v
-            break
-    if not hint and "ret" in raw and str(raw["ret"]) not in ("0", '"0"'):
-        hint = str(raw["ret"])
-    if not hint and raw.get("raw"):
-        hint = raw["raw"]
-    return {"ok": False, "msg": hint or "CK 已失效或格式错误（京东返回无昵称）"}
+def check_jd(ck, full=None):
+    """调用京东 me-api 校验 CK，返回 dict。
+
+    full: 未精简的完整 Cookie（含 ppt_st 等）。京东 me-api 的会话校验与
+    UA/设备字段绑定，用完整 Cookie + 多 UA 依次尝试，命中即视为有效。
+    """
+    cookie = full or ck
+    last_hint = ""
+    for ua in UA_LIST:
+        try:
+            res = http_json("GET", JD_ME_URL,
+                            headers={"Cookie": cookie, "Referer": "https://home.m.jd.com/",
+                                     "User-Agent": ua})
+        except RuntimeError as e:
+            last_hint = str(e)
+            continue
+        raw = res if isinstance(res, dict) else {}
+        data = raw.get("data") or {}
+        base = (data.get("userInfo") or {}).get("baseInfo") or {}
+        nickname = base.get("nickname")
+        if nickname:
+            return {"ok": True, "nickname": nickname,
+                    "curPin": base.get("curPin") or ""}
+        hint = ""
+        for key in ("msg", "message"):
+            v = raw.get(key)
+            if isinstance(v, str):
+                hint = v
+                break
+        if not hint and "ret" in raw and str(raw["ret"]) not in ("0", '"0"'):
+            hint = str(raw["ret"])
+        if not hint and raw.get("raw"):
+            hint = raw["raw"]
+        if hint:
+            last_hint = hint
+    # 多 UA 都没通过，只作为提示，不再阻断推送（青龙自己会校验 CK 有效性）
+    return {"ok": False, "msg": last_hint or "京东接口未返回昵称"}
 
 
 
@@ -809,7 +850,8 @@ class Handler(BaseHTTPRequestHandler):
             if not ck:
                 self._json({"ok": False, "msg": "未找到 pt_key / pt_pin，请粘贴完整的 Cookie"})
                 return
-            result = check_jd(ck)
+            full = parse_ck_raw(body.get("ck", ""))
+            result = check_jd(ck, full)
             result["pin"] = unquote(pin)
             result["ck"] = ck
             self._json(result)
@@ -821,17 +863,18 @@ class Handler(BaseHTTPRequestHandler):
             if not ck:
                 self._json({"ok": False, "msg": "未找到 pt_key / pt_pin，请粘贴完整的 Cookie"})
                 return
-            # 提交前先校验，避免把失效 CK 推进青龙
-            chk = check_jd(ck)
-            if not chk["ok"]:
-                self._json({"ok": False,
-                            "msg": "该 CK 校验未通过（%s），未提交到青龙。请重新获取。"
-                                   % chk.get("msg", "")})
-                return
+            # 校验只作提示，不再硬性拦截：京东 me-api 的会话与 UA/设备绑定，
+            # 抓包/浏览器拿的 CK 常被误判 not login，而青龙任务本身会再校验。
+            # 这里用完整 Cookie + 多 UA 尝试取昵称，取不到也照样提交。
+            full = parse_ck_raw(body.get("ck", ""))
+            chk = check_jd(ck, full)
             try:
                 detail = push_to_ql(ck, pin, chk.get("nickname") or "")
                 self._json({"ok": True, "nickname": chk.get("nickname"),
-                            "detail": detail})
+                            "detail": detail,
+                            "check_note": ("" if chk.get("ok")
+                                           else "本地校验未通过（%s），已提交，青龙任务会自行校验"
+                                                % chk.get("msg", ""))})
             except RuntimeError as e:
                 self._json({"ok": False, "msg": str(e)})
         else:
@@ -1005,7 +1048,7 @@ PAGE = r"""<!doctype html>
       在 <b>m.jd.com</b> 短信验证码登录 → 用 Alook 开发者工具 / 抓包复制完整 Cookie → 粘贴到下方 → 检测 → 提交。
       扫码与一键提取已移除（服务器环境会被京东风控 <code class="k">riskCode 1100</code> 拦截），本工具只需粘贴即可完成。
     </div>
-    <textarea id="ckInput" placeholder="把整段 Cookie 粘贴到这里（乱七八糟没关系，会自动只保留 pt_key / pt_pin）"></textarea>
+    <textarea id="ckInput" placeholder="把整段 Cookie 粘贴到这里（其余字段会原样参与校验，提交时只保留 pt_key / pt_pin）"></textarea>
     <div class="preview" id="preview">识别到账号：<b>—</b></div>
     <div class="grid2">
       <button class="btn ghost" onclick="doCheck()">检测有效性</button>
@@ -1086,7 +1129,9 @@ async function doCheck(){
   try{
     const r=await api('/api/check',{ck:$('ckInput').value});
     if(r.ok){showMsg(true,'✅ CK 有效！昵称：<b>'+esc(r.nickname)+'</b>（账号 '+esc(r.pin)+'）')}
-    else{showMsg(false,'❌ CK 无效：'+esc(r.msg||'未知错误'))}
+    else{showMsg(false,'⚠️ 京东接口未确认：'+esc(r.msg||'未知错误')+
+      '<br><span style="font-weight:400">这不一定代表 CK 失效（抓包/浏览器 CK 常被误判）。'+
+      '可直接点「一键提交到青龙」，青龙任务会自行校验。</span>')}
   }catch(e){showMsg(false,'❌ 请求失败：'+esc(e.message))}
 }
 
@@ -1097,7 +1142,8 @@ async function doPush(){
   $('msg').innerHTML='⏳ 校验中并提交中…';
   try{
     const r=await api('/api/push',{ck:$('ckInput').value});
-    if(r.ok){showMsg(true,'🎉 提交成功！（'+esc(r.nickname||'')+'）<br>'+esc(r.detail));
+    if(r.ok){showMsg(true,'🎉 提交成功！（'+esc(r.nickname||'')+'）<br>'+esc(r.detail)+
+      (r.check_note?'<br><span style="font-weight:400">ℹ️ '+esc(r.check_note)+'</span>':''));
       $('ckInput').value='';parseCk();loadAccounts()}
     else{showMsg(false,'❌ 提交失败：'+esc(r.msg))}
   }catch(e){showMsg(false,'❌ 请求失败：'+esc(e.message))}
